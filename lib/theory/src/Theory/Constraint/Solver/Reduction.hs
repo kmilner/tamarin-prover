@@ -26,7 +26,6 @@ module Theory.Constraint.Solver.Reduction (
   , applyChangeList
   , whileChanging
 
-  , IsACConstructor(..)
   
   -- ** Accessing the 'ProofContext'
   , getProofContext
@@ -259,7 +258,7 @@ labelNodeId = \i rules parent -> do
             unless (isFreshVar m) $ do
                 -- 'm' must be of sort fresh ==> enforce via unification
                 n <- varTerm <$> freshLVar "n" LSortFresh
-                void (solveTermEqs SplitNow OtherRule [Equal m n])
+                void (solveTermEqs SplitNow [Equal m n])
             modM sEdges (S.insert $ Edge (j, ConcIdx 0) (i,v))
 
           -- CR-rule *DG2_{2,u}*: solve a KU-premise by inserting the
@@ -282,7 +281,7 @@ insertChain c p = insertGoal (ChainG c p) False
 -- i.e., the fact equalities are enforced.
 insertEdges :: [(NodeConc, LNFact, LNFact, NodePrem)] -> Reduction ()
 insertEdges edges = do
-    void (solveFactEqs SplitNow OtherRule [ Equal fa1 fa2 | (_, fa1, fa2, _) <- edges ])
+    void (solveFactEqs SplitNow [ Equal fa1 fa2 | (_, fa1, fa2, _) <- edges ])
     modM sEdges (\es -> foldr S.insert es [ Edge c p | (c,_,_,p) <- edges])
 
 -- | Insert an 'Action' atom. Ensures that (almost all) trivial *KU* actions
@@ -415,7 +414,7 @@ insertLast i = do
 -- system than the set of actions was changed.
 insertAtom :: LNAtom -> Reduction ()
 insertAtom ato = case ato of
-    EqE x y       -> void $ solveTermEqs SplitNow OtherRule [Equal x y]
+    EqE x y       -> void $ solveTermEqs SplitNow [Equal x y]
     Subterm x y   -> insertSubterm x y
     Action i fa   -> void $ insertAction (ltermNodeId' i) fa
     Less i j      -> insertLess (LessAtom (ltermNodeId' i) (ltermNodeId' j) Formula)
@@ -629,7 +628,20 @@ setNodes nodes0 = do
     (ruleEqs, nodes) = first concat $ unzip $ map merge $ groupSortOn fst nodes0
 
     merge []            = unreachable "setNodes"
-    merge (keep:remove) = (map (Equal (snd keep) . snd) remove, keep)
+    merge (keep:remove) = (map (Equal (snd keep) . agree . snd) remove, keep)
+      where
+        -- Two constructions of one AC application are one node of the
+        -- graph. Each goal that put one here keeps its own demands on
+        -- earlier knowledge, so the surviving premises need not agree with
+        -- the other rule's.
+        agree ru
+          -- only exclusive-or and user-defined symbols: diff mode inserts
+          -- n-ary product and union nodes
+          | blockConstrRule ru /= Nothing
+            && blockConstrRule ru == blockConstrRule (snd keep)
+            && length (get rPrems ru) == length (get rPrems (snd keep))
+                      = set rPrems (get rPrems (snd keep)) ru
+          | otherwise = ru
 
 -- | Apply the current substitution of the equation store to the node ids and
 -- ensure uniqueness of the labels, as required by rule *U_lbl*. Indicates
@@ -709,13 +721,6 @@ conjoinSystem sys = do
 -- multiple equation stores.
 data SplitStrategy = SplitNow | SplitLater
 
--- | 'IsACConstructor' indicates whether the equality to be solved is
--- involves an AC-constructor (giving the two variables in the premises
--- of the constructor) or not. This is used to avoid unnecessary
--- AC unifiers.
-data IsACConstructor = ACConstructor LVar LVar  | OtherRule
-  deriving (Eq, Show)
-
 -- The 'ChangeIndicator' indicates whether at least one non-trivial equality
 -- was solved.
 
@@ -730,8 +735,8 @@ noContradictoryEqStore = (contradictoryIf . eqsIsFalse) =<< getM sEqStore
 --
 -- Note that updating the remaining parts of the constraint system with the
 -- substitution has to be performed using a separate call to 'substSystem'.
-solveTermEqs :: SplitStrategy -> IsACConstructor -> [Equal LNTerm] -> Reduction ChangeIndicator
-solveTermEqs splitStrat isAC eqs0 =
+solveTermEqs :: SplitStrategy -> [Equal LNTerm] -> Reduction ChangeIndicator
+solveTermEqs splitStrat eqs0 =
     case filter (not . evalEqual) eqs0 of
       []  -> do return Unchanged
       eqs1 -> do
@@ -743,11 +748,7 @@ solveTermEqs splitStrat isAC eqs0 =
             =<< case (maySplitId, splitStrat) of
                   (Just splitId, SplitNow) -> disjunctionOfList
                                                 $ fromJustNote "solveTermEqs"
-                                                $ performSplit 
-                                                  (case isAC of
-                                                    ACConstructor v1 v2 -> removePermutations hnd eqs2 splitId v1 v2
-                                                    OtherRule -> eqs2)
-                                                  splitId
+                                                $ performSplit eqs2 splitId
                   (Just splitId, SplitLater) -> do
                       insertGoal (SplitG splitId) False
                       return eqs2
@@ -758,23 +759,23 @@ solveTermEqs splitStrat isAC eqs0 =
 -- | Add a list of equalities in substitution form to the equation store
 solveSubstEqs :: SplitStrategy -> LNSubst -> Reduction ChangeIndicator
 solveSubstEqs split subst =
-    solveTermEqs split OtherRule [Equal (varTerm v) t | (v, t) <- substToList subst]
+    solveTermEqs split [Equal (varTerm v) t | (v, t) <- substToList subst]
 
 -- | Add a list of node equalities to the equation store.
 solveNodeIdEqs :: [Equal NodeId] -> Reduction ChangeIndicator
-solveNodeIdEqs = solveTermEqs SplitNow OtherRule . map (fmap varTerm)
+solveNodeIdEqs = solveTermEqs SplitNow . map (fmap varTerm)
 
 -- | Add a list of fact equalities to the equation store, if possible.
-solveFactEqs :: SplitStrategy -> IsACConstructor -> [Equal LNFact] -> Reduction ChangeIndicator
-solveFactEqs split isAC eqs = do
+solveFactEqs :: SplitStrategy -> [Equal LNFact] -> Reduction ChangeIndicator
+solveFactEqs split eqs = do
     contradictoryIf (not $ all evalEqual $ map (fmap factTag) eqs)
-    solveListEqs (solveTermEqs split isAC) $ map (fmap factTerms) eqs
+    solveListEqs (solveTermEqs split) $ map (fmap factTerms) eqs
 
 -- | Add a list of rule equalities to the equation store, if possible.
 solveRuleEqs :: SplitStrategy -> [Equal RuleACInst] -> Reduction ChangeIndicator
 solveRuleEqs split eqs = do
     contradictoryIf (not $ all evalEqual $ map (fmap (get rInfo)) eqs)
-    solveListEqs (solveFactEqs split OtherRule) $
+    solveListEqs (solveFactEqs split) $
         map (fmap (get rConcs)) eqs ++ map (fmap (get rPrems)) eqs
         ++ map (fmap (get rActs)) eqs
 

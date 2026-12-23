@@ -1,0 +1,20 @@
+theory SoundnessXorPremisePermutation
+begin
+
+builtins: xor
+
+// The adversary learns ~a and ~b, builds ~a XOR ~b and sends it twice: Check fires
+// with u = ~b and z = ~a. L is re-emitted, so both KU goals are solved while
+// u and z are variables, and the two constructions later become one node.
+rule Setup:
+  [ Fr(~a), Fr(~b) ] --[ S() ]-> [ Out(<~a,~b>), St(~a,~b), L(~a,~b,~b,~a) ]
+
+rule Check:
+  [ St(a,b), In(u XOR a), In(z XOR b), L(a,b,u,z) ]
+  --[ Done() ]-> [ L(a,b,u,z) ]
+
+lemma never_done: "not Ex #i. Done()@i"
+
+lemma can_done: exists-trace "Ex #i. Done()@i"
+
+end

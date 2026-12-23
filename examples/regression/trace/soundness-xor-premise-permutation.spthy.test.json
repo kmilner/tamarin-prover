@@ -1,0 +1,15 @@
+{
+  "tests": [
+    {
+      "name": "xor-construction-merged-across-goals",
+      "args": [
+        "--prove",
+        "--quit-on-warning"
+      ],
+      "contains": [
+        "never_done (all-traces): falsified - found trace",
+        "can_done (exists-trace): verified"
+      ]
+    }
+  ]
+}
