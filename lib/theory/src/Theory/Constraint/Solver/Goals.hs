@@ -218,26 +218,97 @@ solveGoal goal = do
 solveAction :: [RuleAC]          -- ^ All rules labelled with an action
             -> (NodeId, LNFact)  -- ^ The action we are looking for.
             -> Reduction String  -- ^ A sensible case name.
-solveAction rules (i, fa@(Fact _ ann _)) = do
+solveAction = solveActionBy False
+
+-- | 'solveAction', where with the flag set the node of the action is a
+-- coerce node.
+solveActionBy :: Bool -> [RuleAC] -> (NodeId, LNFact) -> Reduction String
+solveActionBy onlyCoerce rules0 (i, fa@(Fact _ ann _)) = do
     mayRu <- M.lookup i <$> getM sNodes
     showRuleCaseName <$> case mayRu of
-        Nothing -> case fa of
-            (Fact KUFact _ [m@(FAPP (AC o) ts)]) -> do
-                   ru  <- labelNodeId i (annotatePrems <$> rules) Nothing
-                   let prems = map getKUVars $ get rPrems ru
+        Nothing -> do
+            ru <- labelNodeId i (annotatePrems <$> rules) Nothing
+            case (fa, blockConstrRule ru) of
+              -- exclusive-or and user-defined AC symbols: the cases are the
+              -- readings of the node by blocks, not the unifiers
+              (Fact KUFact _ [FAPP g operands], Just f@(AC sym)) | g == f ->
+                   blockConstructionCases sym operands ru
+              _                                  -> do
                    act <- disjunctionOfList $ get rActs ru
-                   void (solveFactEqs SplitNow (ACConstructor (head prems) (prems!!1)) [Equal fa act])
-                   return ru
-            _                                    -> do
-                   ru  <- labelNodeId i (annotatePrems <$> rules) Nothing
-                   act <- disjunctionOfList $ get rActs ru
-                   void (solveFactEqs SplitNow OtherRule [Equal fa act])
-                   return ru
-        Just ru -> do unless (fa `elem` get rActs ru) $ do
+                   void (solveFactEqs SplitNow [Equal fa act])
+            return ru
+        Just ru -> do contradictoryIf (onlyCoerce && not (isCoerceRule ru))
+                      unless (fa `elem` get rActs ru) $ do
                           act <- disjunctionOfList $ get rActs ru
-                          void (solveFactEqs SplitNow OtherRule [Equal fa act])
+                          void (solveFactEqs SplitNow [Equal fa act])
                       return ru
   where
+    rules | onlyCoerce = filter isCoerceRule rules0
+          | otherwise  = rules0
+
+    -- The cases of solving a KU-goal at @i@ with the construction rule @ru@
+    -- of the AC symbol @sym@, which already labels @i@ here.
+    --
+    -- The operands of a constructed application fall into blocks, each
+    -- known earlier other than by this construction: a single operand, or
+    -- several that were only learned together, the conclusion of a coerce
+    -- node. Every union of blocks is known earlier too. Take one operand
+    -- @t@ (the first that is no message variable, else the first) and the rest @r@
+    -- of the goal. Then one of these holds, and each is a case:
+    --
+    --   * whole: @t@ is a union of blocks, so @t@ and @r@ are known;
+    --   * inBlock: a block holds @t@ and a part @z@ of @r = f(z,y)@;
+    --   * split: a block holds a part @w@ of @t = f(w,w')@ and all of @r@;
+    --   * splitBoth: a block holds a part @w@ of @t = f(w,w')@ and a part
+    --     @z@ of @r = f(z,y)@.
+    --
+    -- The first premise is the block (in whole, @t@), the second what is
+    -- left. Outside whole the block's earlier KU-action is solved by coerce
+    -- at once. The unifiers of the rule with the goal are not used.
+    blockConstructionCases :: ACSym -> [LNTerm] -> RuleACInst -> Reduction ()
+    blockConstructionCases sym operands ru = case get rPrems ru of
+      [Fact _ _ [prem1], Fact _ _ [prem2]] -> do
+        let at     = fromMaybe 0 $ findIndex (not . isMsgVar) operands
+            chosen = operands !! at
+            rest   = acApp [ t | (k, t) <- zip [(0::Int)..] operands, k /= at ]
+            acApp  = fAppAC sym
+            msgVar = varTerm <$> freshLVar "x" LSortMsg
+        kind <- disjunctionOfList [0 :: Int .. 3]
+        eqs <- case kind of
+          0 -> return [Equal prem1 chosen, Equal prem2 rest]
+          1 -> do z <- msgVar; y <- msgVar
+                  return [Equal rest (acApp [z, y]), Equal prem1 (acApp [chosen, z]), Equal prem2 y]
+          2 -> do w <- msgVar; w' <- msgVar
+                  return [Equal chosen (acApp [w, w']), Equal prem1 (acApp [w, rest]), Equal prem2 w']
+          _ -> do w <- msgVar; w' <- msgVar; z <- msgVar; y <- msgVar
+                  return [ Equal chosen (acApp [w, w']), Equal rest (acApp [z, y])
+                         , Equal prem1 (acApp [w, z]), Equal prem2 (acApp [w', y]) ]
+        void (solveTermEqs SplitNow eqs)
+        unless (kind == 0) $ coerceBlock prem1
+      _ -> error "blockConstructionCases: construction rule without two premises"
+
+    -- The premise @block0@ of the construction at @i@ is a block of several
+    -- operands: its earlier KU-action is the action of a coerce node.
+    coerceBlock :: LNTerm -> Reduction ()
+    coerceBlock block0 = do
+        void substSystem
+        subst <- getM sSubst
+        let block = apply subst block0
+            i'    = apply subst i
+        goals <- getM sGoals
+        less  <- getM sLessAtoms
+        -- the earlier KU action of the block (the oldest, if several)
+        let earlier = sortOn (\(nr, _, _) -> nr)
+              [ (get gsNr status, j, ku)
+              | (ActionG j ku@(Fact KUFact _ (t:_)), status) <- M.toList goals
+              , t == block
+              , any (\(LessAtom j' i'' _) -> j' == j && i'' == i') (S.toList less) ]
+        case earlier of
+          []           -> return ()
+          (_, j, ku):_ -> do
+            markGoalAsSolved "coerce" (ActionG j ku)
+            void (solveActionBy True rules0 (j, ku))
+
     -- If the fact in the action goal has annotations, then consider annotated
     -- versions of intruder rules (this allows high or low priority intruder knowledge
     -- goals to propagate to intruder knowledge of subterms)
@@ -245,11 +316,6 @@ solveAction rules (i, fa@(Fact _ ann _)) = do
         if not (S.null ann) && isIntruderRule ru then
             Rule ri (annotateFact ann <$> ps) cs (annotateFact ann <$> as) nvs
             else ru
-    
-    getKUVars (Fact KUFact _ [m]) = case viewTerm m of
-                                      (Lit  (Var v)) -> v
-                                      _              -> error "getKUVars: should be impossible"
-    getKUVars _                   = error "getKUVars: should be impossible"
 
 -- | CR-rules *DG_{2,P}* and *DG_{2,d}*: solve a premise with a direct edge
 -- from a unifying conclusion or using a destruction chain.

@@ -80,6 +80,7 @@ module Theory.Model.Rule (
   , isIEqualityRule
   , isConstrRule
   , isACConstrRule
+  , blockConstrRule
   , isPubConstrRule
   , isNatConstrRule
   , isFreshRule
@@ -721,6 +722,15 @@ isACConstrRule :: HasRuleName r => r -> Maybe FunSym
 isACConstrRule ru = case ruleName ru of
   IntrInfo (ConstrRule _ f@(AC _)) -> Just f
   _                                -> Nothing
+
+-- | Returns the function iff the rule is the construction rule of exclusive-or
+-- or of a user-defined AC symbol: an application of these can be known
+-- without its operands, so its construction is solved by blocks.
+blockConstrRule :: HasRuleName r => r -> Maybe FunSym
+blockConstrRule ru = case isACConstrRule ru of
+  Just f@(AC Xor)       -> Just f
+  Just f@(AC (ACfct _)) -> Just f
+  _                     -> Nothing
 
 -- | True iff the rule is a construction rule.
 isPubConstrRule :: HasRuleName r => r -> Bool
