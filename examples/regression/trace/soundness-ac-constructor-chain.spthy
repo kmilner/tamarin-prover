@@ -1,0 +1,23 @@
+theory SoundnessAcConstructorChain
+begin
+
+functions: f/2 [AC]
+
+// The adversary learns ~a, ~b and ~c, builds f(~b,~c), then f(~a,~b,~c), and
+// sends it twice: Check fires with u = ~b, w = ~c, z = ~a and y = ~c. L is
+// re-emitted, so both KU goals are solved while their variables are unbound,
+// and the two chains of constructions later conclude the same message.
+rule Setup:
+  [ Fr(~a), Fr(~b), Fr(~c) ]
+  --[ S() ]->
+  [ Out(<~a,~b,~c>), L(~a,~b,~b,~c,~a,~c), St(~a,~b) ]
+
+rule Check:
+  [ St(a,b), In(f(u,a,w)), In(f(z,b,y)), L(a,b,u,w,z,y) ]
+  --[ Done() ]-> [ L(a,b,u,w,z,y) ]
+
+lemma never_done: "not Ex #i. Done()@i"
+
+lemma can_done: exists-trace "Ex #i. Done()@i"
+
+end
